@@ -1,0 +1,429 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <title>Fedora PC</title>
+  <style>
+    * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; user-select: none; -webkit-user-select: none; }
+    html, body {
+      margin: 0; padding: 0; width: 100%; height: 100dvh;
+      overflow: hidden; background: #000; touch-action: none;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
+    }
+    #v {
+      position: fixed; inset: 0; width: 100%; height: 100%;
+      object-fit: contain; background: #000; display: block;
+    }
+    #kbd {
+      position: fixed; left: -9999px; top: 0; width: 1px; height: 1px;
+      opacity: 0; border: 0; padding: 0; font-size: 16px;
+    }
+    #status {
+      position: fixed; top: calc(10px + env(safe-area-inset-top)); left: 50%;
+      transform: translateX(-50%);
+      padding: 6px 12px; border-radius: 999px;
+      background: rgba(15, 20, 30, 0.78); color: #e5e7eb;
+      border: 1px solid rgba(255,255,255,0.14);
+      font-size: 12px; font-weight: 500;
+      backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+      pointer-events: none; z-index: 20; transition: opacity .25s ease;
+    }
+    #status.hide { opacity: 0; }
+    #bar {
+      position: fixed; right: 10px; bottom: calc(10px + env(safe-area-inset-bottom));
+      left: 10px; z-index: 30;
+      display: flex; align-items: center; justify-content: flex-end; gap: 6px;
+      pointer-events: none;
+    }
+    #drawer {
+      display: flex; align-items: center; gap: 5px;
+      padding: 5px 6px; border-radius: 14px;
+      background: rgba(15, 20, 30, 0.82);
+      border: 1px solid rgba(255,255,255,0.16);
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+      overflow-x: auto; max-width: calc(100vw - 68px);
+      pointer-events: auto; scrollbar-width: none;
+    }
+    #drawer::-webkit-scrollbar { display: none; }
+    #drawer.collapsed { display: none; }
+    .tb {
+      flex: 0 0 auto; height: 34px; min-width: 34px; padding: 0 9px;
+      border-radius: 9px; border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(255,255,255,0.08); color: #f3f4f6;
+      font-size: 12px; font-weight: 600; cursor: pointer;
+      display: inline-flex; align-items: center; justify-content: center;
+    }
+    .tb.active { background: #3b82f6; border-color: #3b82f6; color: #fff; }
+    #fab {
+      flex: 0 0 auto; width: 42px; height: 42px; border-radius: 50%;
+      border: 1px solid rgba(255,255,255,0.22);
+      background: rgba(15, 20, 30, 0.84); color: #fff;
+      font-size: 18px; cursor: pointer; pointer-events: auto;
+      backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    }
+  </style>
+</head>
+<body>
+  <video id="v" playsinline muted autoplay></video>
+  <input id="kbd" type="text" autocomplete="off" autocorrect="off" autocapitalize="none" spellcheck="false">
+  <div id="status">Подключение...</div>
+
+  <div id="bar">
+    <div id="drawer" class="collapsed">
+      <button class="tb" id="b-kbd" title="Клавиатура">⌨</button>
+      <button class="tb" data-tap="Escape">Esc</button>
+      <button class="tb" data-tap="Tab">Tab</button>
+      <button class="tb" id="m-ctrl" data-mod="Control">Ctrl</button>
+      <button class="tb" id="m-alt" data-mod="Alt">Alt</button>
+      <button class="tb" id="m-win" data-mod="Meta">Win</button>
+      <button class="tb" id="b-mode">Трекпад</button>
+      <button class="tb" id="b-q">fast</button>
+      <button class="tb" id="b-fs">⛶</button>
+      <button class="tb" id="b-out">Выход</button>
+    </div>
+    <button id="fab" type="button" title="Меню">☰</button>
+  </div>
+
+  <script>
+    const video = document.getElementById("v");
+    const kbd = document.getElementById("kbd");
+    const statusEl = document.getElementById("status");
+    const drawer = document.getElementById("drawer");
+    const fab = document.getElementById("fab");
+    const modeBtn = document.getElementById("b-mode");
+    const qBtn = document.getElementById("b-q");
+
+    const PRESETS = ["eco", "fast", "hd"];
+    let curPreset = "fast";
+    let mode = "trackpad"; // trackpad | direct
+    let ws = null;
+    let pc = null;
+    let retryTimer = null;
+    let statusTimer = null;
+    let mods = { Control: false, Alt: false, Meta: false };
+    let deskW = 1920, deskH = 1080;
+
+    function setStatus(text, autoHide = false) {
+      statusEl.textContent = text;
+      statusEl.classList.remove("hide");
+      clearTimeout(statusTimer);
+      if (autoHide) {
+        statusTimer = setTimeout(() => statusEl.classList.add("hide"), 2200);
+      }
+    }
+
+    function send(obj) {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify(obj));
+      }
+    }
+
+    function clearMods() {
+      for (const k of Object.keys(mods)) {
+        if (mods[k]) {
+          mods[k] = false;
+          send({ t: "key", key: k, down: false });
+        }
+      }
+      document.querySelectorAll("[data-mod]").forEach(el => el.classList.remove("active"));
+    }
+
+    function resetPC() {
+      if (pc) {
+        try { pc.close(); } catch (_) {}
+        pc = null;
+      }
+    }
+
+    function makePC() {
+      resetPC();
+      pc = new RTCPeerConnection({ iceServers: [] });
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && ev.candidate.candidate) {
+          send({ t: "ice", mline: ev.candidate.sdpMLineIndex ?? 0, candidate: ev.candidate.candidate });
+        }
+      };
+      pc.ontrack = (ev) => {
+        if (ev.receiver) {
+          try { if ("jitterBufferTarget" in ev.receiver) ev.receiver.jitterBufferTarget = 0; } catch (_) {}
+          try { if ("playoutDelayHint" in ev.receiver) ev.receiver.playoutDelayHint = 0; } catch (_) {}
+        }
+        if (ev.streams && ev.streams[0]) {
+          video.srcObject = ev.streams[0];
+        } else {
+          video.srcObject = new MediaStream([ev.track]);
+        }
+        video.play().catch(() => {});
+      };
+      pc.onconnectionstatechange = () => {
+        const st = pc ? pc.connectionState : "closed";
+        if (st === "connected") {
+          setStatus("Подключено", true);
+        } else if (st === "failed" || st === "disconnected") {
+          setStatus("Переподключение...");
+        }
+      };
+      return pc;
+    }
+
+    function connect() {
+      clearTimeout(retryTimer);
+      if (ws) {
+        try { ws.close(); } catch (_) {}
+        ws = null;
+      }
+      const proto = location.protocol === "https:" ? "wss" : "ws";
+      setStatus("Подключение...");
+      ws = new WebSocket(`${proto}://${location.host}/ws`);
+
+      ws.onopen = () => setStatus("Инициализация видео...");
+      ws.onmessage = async (ev) => {
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch (_) { return; }
+        if (msg.t === "hello") {
+          if (msg.width) deskW = msg.width;
+          if (msg.height) deskH = msg.height;
+          if (msg.preset) { curPreset = msg.preset; qBtn.textContent = curPreset; }
+        } else if (msg.t === "info") {
+          setStatus(`${msg.encoder} · ${msg.preset}`, true);
+        } else if (msg.t === "restart") {
+          resetPC();
+          curPreset = msg.preset || curPreset;
+          qBtn.textContent = curPreset;
+          setStatus(`Качество: ${curPreset}...`);
+        } else if (msg.t === "offer") {
+          const peer = makePC();
+          await peer.setRemoteDescription({ type: "offer", sdp: msg.sdp });
+          const answer = await peer.createAnswer();
+          await peer.setLocalDescription(answer);
+          send({ t: "answer", sdp: answer.sdp });
+        } else if (msg.t === "ice" && pc && msg.candidate) {
+          try {
+            await pc.addIceCandidate({ candidate: msg.candidate, sdpMLineIndex: msg.mline ?? 0 });
+          } catch (_) {}
+        } else if (msg.t === "error") {
+          setStatus(msg.msg || "Ошибка", false);
+        }
+      };
+
+      ws.onclose = (ev) => {
+        resetPC();
+        if (ev.code === 4000) {
+          setStatus("Открыто на другом устройстве");
+          return;
+        }
+        setStatus("Нет связи, повтор...");
+        retryTimer = setTimeout(connect, 2000);
+      };
+      ws.onerror = () => {};
+    }
+
+    // Map clientX/clientY to normalized [0..1] coords inside object-fit:contain video
+    function videoNormCoords(clientX, clientY) {
+      const rect = video.getBoundingClientRect();
+      const vw = video.videoWidth || deskW;
+      const vh = video.videoHeight || deskH;
+      const scale = Math.min(rect.width / vw, rect.height / vh);
+      const dispW = vw * scale;
+      const dispH = vh * scale;
+      const offX = rect.left + (rect.width - dispW) / 2;
+      const offY = rect.top + (rect.height - dispH) / 2;
+      return {
+        x: Math.max(0, Math.min(1, (clientX - offX) / dispW)),
+        y: Math.max(0, Math.min(1, (clientY - offY) / dispH)),
+      };
+    }
+
+    // Touch handling (Trackpad & Direct)
+    let touchState = null;
+    video.addEventListener("touchstart", (e) => {
+      if (e.target !== video) return;
+      e.preventDefault();
+      const ts = e.touches;
+      const now = performance.now();
+      if (ts.length === 1) {
+        const p = ts[0];
+        if (mode === "direct") {
+          const c = videoNormCoords(p.clientX, p.clientY);
+          send({ t: "move", x: c.x, y: c.y });
+        }
+        const timer = setTimeout(() => {
+          if (touchState && touchState.count === 1 && !touchState.moved) {
+            touchState.dragging = true;
+            send({ t: "btn", b: "left", down: true });
+            if (navigator.vibrate) navigator.vibrate(15);
+          }
+        }, 450);
+        touchState = {
+          count: 1, startX: p.clientX, startY: p.clientY,
+          lastX: p.clientX, lastY: p.clientY,
+          startTime: now, moved: false, dragging: false, timer,
+        };
+      } else if (ts.length === 2) {
+        if (touchState && touchState.timer) clearTimeout(touchState.timer);
+        if (touchState && touchState.dragging) send({ t: "btn", b: "left", down: false });
+        const midX = (ts[0].clientX + ts[1].clientX) / 2;
+        const midY = (ts[0].clientY + ts[1].clientY) / 2;
+        touchState = {
+          count: 2, startX: midX, startY: midY,
+          lastX: midX, lastY: midY,
+          startTime: now, moved: false, dragging: false, timer: null,
+        };
+      }
+    }, { passive: false });
+
+    video.addEventListener("touchmove", (e) => {
+      if (!touchState) return;
+      e.preventDefault();
+      const ts = e.touches;
+      if (touchState.count === 1 && ts.length === 1) {
+        const p = ts[0];
+        const dx = p.clientX - touchState.lastX;
+        const dy = p.clientY - touchState.lastY;
+        if (Math.hypot(p.clientX - touchState.startX, p.clientY - touchState.startY) > 6) {
+          touchState.moved = true;
+          if (touchState.timer) { clearTimeout(touchState.timer); touchState.timer = null; }
+        }
+        touchState.lastX = p.clientX;
+        touchState.lastY = p.clientY;
+        if (mode === "trackpad") {
+          send({ t: "rel", dx: dx * 1.6, dy: dy * 1.6 });
+        } else {
+          const c = videoNormCoords(p.clientX, p.clientY);
+          send({ t: "move", x: c.x, y: c.y });
+        }
+      } else if (touchState.count === 2 && ts.length >= 2) {
+        const midX = (ts[0].clientX + ts[1].clientX) / 2;
+        const midY = (ts[0].clientY + ts[1].clientY) / 2;
+        const dx = midX - touchState.lastX;
+        const dy = midY - touchState.lastY;
+        if (Math.hypot(midX - touchState.startX, midY - touchState.startY) > 8) {
+          touchState.moved = true;
+        }
+        touchState.lastX = midX;
+        touchState.lastY = midY;
+        send({ t: "scroll", dx: -dx * 0.8, dy: -dy * 1.1 });
+      }
+    }, { passive: false });
+
+    video.addEventListener("touchend", (e) => {
+      if (!touchState) return;
+      e.preventDefault();
+      if (touchState.timer) clearTimeout(touchState.timer);
+      const dt = performance.now() - touchState.startTime;
+      if (touchState.dragging) {
+        send({ t: "btn", b: "left", down: false });
+      } else if (!touchState.moved && dt < 350) {
+        if (touchState.count === 1) {
+          send({ t: "click", b: "left" });
+        } else if (touchState.count === 2) {
+          send({ t: "click", b: "right" });
+        }
+      }
+      if (e.touches.length === 0) touchState = null;
+    }, { passive: false });
+
+    // Desktop mouse & wheel forwarding
+    function mouseBtnName(btn) {
+      return btn === 2 ? "right" : (btn === 1 ? "middle" : "left");
+    }
+    video.addEventListener("mousemove", (e) => {
+      if (e.pointerType === "touch") return;
+      const c = videoNormCoords(e.clientX, e.clientY);
+      send({ t: "move", x: c.x, y: c.y });
+    });
+    video.addEventListener("mousedown", (e) => {
+      const c = videoNormCoords(e.clientX, e.clientY);
+      send({ t: "move", x: c.x, y: c.y });
+      send({ t: "btn", b: mouseBtnName(e.button), down: true });
+    });
+    video.addEventListener("mouseup", (e) => {
+      send({ t: "btn", b: mouseBtnName(e.button), down: false });
+    });
+    video.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      send({ t: "scroll", dx: e.deltaX, dy: e.deltaY });
+    }, { passive: false });
+    video.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    // Desktop keyboard forwarding (skip when hidden mobile input is focused)
+    window.addEventListener("keydown", (e) => {
+      if (document.activeElement === kbd) return;
+      if (["Tab", "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Backspace", " "].includes(e.key)) {
+        e.preventDefault();
+      }
+      send({ t: "key", key: e.key, down: true });
+    });
+    window.addEventListener("keyup", (e) => {
+      if (document.activeElement === kbd) return;
+      send({ t: "key", key: e.key, down: false });
+    });
+
+    // Mobile hidden input -> text / Enter / Backspace
+    kbd.addEventListener("input", () => {
+      const val = kbd.value;
+      if (val) {
+        send({ t: "text", text: val });
+        kbd.value = "";
+        clearMods();
+      }
+    });
+    kbd.addEventListener("keydown", (e) => {
+      if (e.key === "Backspace" || e.key === "Enter" || e.key === "Tab" || e.key === "Escape") {
+        e.preventDefault();
+        send({ t: "tap", key: e.key });
+        clearMods();
+      }
+    });
+
+    // Toolbar controls
+    fab.addEventListener("click", () => {
+      drawer.classList.toggle("collapsed");
+    });
+    document.getElementById("b-kbd").addEventListener("click", () => {
+      kbd.focus();
+    });
+    document.querySelectorAll("[data-tap]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        send({ t: "tap", key: btn.dataset.tap });
+        clearMods();
+      });
+    });
+    document.querySelectorAll("[data-mod]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        const m = btn.dataset.mod;
+        mods[m] = !mods[m];
+        btn.classList.toggle("active", mods[m]);
+        send({ t: "key", key: m, down: mods[m] });
+      });
+    });
+    modeBtn.addEventListener("click", () => {
+      mode = mode === "trackpad" ? "direct" : "trackpad";
+      modeBtn.textContent = mode === "trackpad" ? "Трекпад" : "Прямой";
+      modeBtn.classList.toggle("active", mode === "direct");
+    });
+    qBtn.addEventListener("click", () => {
+      const next = PRESETS[(PRESETS.indexOf(curPreset) + 1) % PRESETS.length];
+      curPreset = next;
+      qBtn.textContent = next;
+      send({ t: "quality", preset: next });
+    });
+    document.getElementById("b-fs").addEventListener("click", () => {
+      if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.().catch(() => {});
+      }
+    });
+    document.getElementById("b-out").addEventListener("click", async () => {
+      await fetch("/api/logout", { method: "POST" });
+      location.replace("/");
+    });
+
+    connect();
+  </script>
+</body>
+</html>
